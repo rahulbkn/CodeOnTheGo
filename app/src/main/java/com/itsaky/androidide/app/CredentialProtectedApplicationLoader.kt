@@ -1,0 +1,394 @@
+package com.itsaky.androidide.app
+
+import android.content.Intent
+import androidx.appcompat.app.AppCompatDelegate
+import androidx.core.os.LocaleListCompat
+import com.blankj.utilcode.util.ThrowableUtils
+import com.google.android.material.color.DynamicColors
+import com.itsaky.androidide.activities.CrashHandlerActivity
+import com.itsaky.androidide.activities.editor.IDELogcatReader
+import com.itsaky.androidide.editor.schemes.IDEColorSchemeProvider
+import com.itsaky.androidide.eventbus.events.preferences.PreferenceChangeEvent
+import com.itsaky.androidide.managers.ToolsManager
+import com.itsaky.androidide.plugins.PluginLogger
+import com.itsaky.androidide.plugins.base.PluginFragmentHelper
+import com.itsaky.androidide.plugins.manager.core.PluginManager
+import com.itsaky.androidide.preferences.internal.DevOpsPreferences
+import com.itsaky.androidide.preferences.internal.GeneralPreferences
+import com.itsaky.androidide.resources.localization.LocaleProvider
+import com.itsaky.androidide.ui.themes.IDETheme
+import com.itsaky.androidide.ui.themes.IThemeManager
+import com.itsaky.androidide.utils.Environment
+import com.itsaky.androidide.utils.FeatureFlags
+import com.itsaky.androidide.utils.FileUtil
+import com.itsaky.androidide.utils.VMUtils
+import com.itsaky.androidide.eventbus.events.plugin.PluginCrashedEvent
+import io.sentry.Sentry
+import kotlinx.coroutines.DelicateCoroutinesApi
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.GlobalScope
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.greenrobot.eventbus.EventBus
+import org.greenrobot.eventbus.Subscribe
+import org.greenrobot.eventbus.ThreadMode
+import org.slf4j.LoggerFactory
+import android.os.Handler
+import android.os.Looper
+import android.os.UserManager
+import androidx.work.WorkManager
+import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.system.exitProcess
+
+/**
+ * An [ApplicationLoader] which requires the credential protected storage
+ * to be available initialization.
+ *
+ * Components that need to access the credential protected storage must be
+ * initialized here.
+ *
+ * @author Akash Yadav
+ */
+internal object CredentialProtectedApplicationLoader : ApplicationLoader {
+	private val logger = LoggerFactory.getLogger(CredentialProtectedApplicationLoader::class.java)
+
+	private val _isLoaded = AtomicBoolean(false)
+	private lateinit var application: IDEApplication
+
+	var ideLogcatReader: IDELogcatReader? = null
+		private set
+
+	var pluginManager: PluginManager? = null
+		private set
+
+	val isLoaded: Boolean
+		get() = _isLoaded.get()
+
+	override suspend fun load(app: IDEApplication) {
+		if (isLoaded) {
+			logger.warn("Attempt to perform multiple loads of the application. Ignoring.")
+			return
+		}
+
+		_isLoaded.set(true)
+
+		logger.info("Loading credential protected storage context components...")
+		application = app
+
+		if (!isCredentialStorageReady(app)) {
+            logger.error("Credential protected storage is not ready. Skipping credential protected initialization.")
+            return
+        }
+
+        initializeWorkManagerSafely(app)
+
+		Environment.init(app)
+
+		FeatureFlags.initialize()
+		LeakCanaryConfig.applyFromFeatureFlags()
+
+		EventBus.getDefault().register(this)
+
+		// Load termux application
+		TermuxApplicationLoader.load(app)
+
+		if (DevOpsPreferences.dumpLogs) {
+			startLogcatReader()
+		}
+
+		withContext(Dispatchers.Main) {
+			AppCompatDelegate.setDefaultNightMode(GeneralPreferences.uiMode)
+
+			if (IThemeManager.getInstance().getCurrentTheme() == IDETheme.MATERIAL_YOU) {
+				DynamicColors.applyToActivitiesIfAvailable(app)
+			}
+		}
+
+		initializePluginSystem()
+		installPluginCrashLooperGuard()
+
+		app.coroutineScope.launch(Dispatchers.IO) {
+			// color schemes are stored in files
+			// initialize scheme provider on the IO dispatcher
+			IDEColorSchemeProvider.init()
+		}
+
+		if (!VMUtils.isJvm || VMUtils.isInstrumentedTest) {
+			ToolsManager.init(app, null)
+		}
+	}
+
+    private fun isCredentialStorageReady(app: IDEApplication): Boolean {
+        val userManager = app.getSystemService(UserManager::class.java)
+
+        if (!userManager.isUserUnlocked) return false
+
+        val filesDir = app.filesDir
+        val noBackupDir = app.noBackupFilesDir
+
+        if (!filesDir.exists()) filesDir.mkdirs()
+        if (!noBackupDir.exists()) noBackupDir.mkdirs()
+
+        return filesDir.exists() &&
+            filesDir.isDirectory &&
+            noBackupDir.exists() &&
+            noBackupDir.isDirectory
+    }
+
+    private fun initializeWorkManagerSafely(app: IDEApplication) {
+        runCatching {
+            WorkManager.getInstance(app)
+        }.onFailure { error ->
+            logger.error("Failed to get WorkManager instance after storage validation", error)
+            Sentry.captureException(error)
+        }
+    }
+
+	fun handleUncaughtException(
+		thread: Thread,
+		exception: Throwable,
+	) {
+		val pluginManager = PluginManager.getInstance()
+		val pluginId = runCatching {
+			pluginManager?.let { pm ->
+				pm.crashTracker.findPluginForStackTrace(
+					exception,
+					pm.getLoadedPluginIds()
+				) { pm.getClassLoaderForPluginId(it) }
+			}
+		}.getOrNull()
+
+		if (pluginId != null) {
+			handlePluginCrash(pluginId, exception)
+			return
+		}
+
+		writeException(exception)
+		Sentry.captureException(exception)
+
+		runCatching {
+			val intent = Intent()
+			intent.action = CrashHandlerActivity.REPORT_ACTION
+			intent.putExtra(
+				CrashHandlerActivity.TRACE_KEY,
+				ThrowableUtils.getFullStackTrace(exception),
+			)
+			intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+			IDEApplication.instance.startActivity(intent)
+		}.onFailure { error ->
+			Sentry.captureException(error)
+			logger.error("Unable to start crash handler activity", error)
+		}
+
+		IDEApplication.instance.uncaughtExceptionHandler?.uncaughtException(thread, exception)
+
+		exitProcess(EXIT_CODE_CRASH)
+	}
+
+	private fun handlePluginCrash(pluginId: String, exception: Throwable) {
+		runCatching {
+			writeException(exception)
+
+			Sentry.withScope { scope ->
+				scope.setTag("plugin_crash", "true")
+				scope.setTag("plugin_id", pluginId)
+				Sentry.captureException(exception)
+			}
+
+			val pluginManager = PluginManager.getInstance() ?: return
+			val result = pluginManager.recordPluginCrash(pluginId)
+
+			val wasDisabled = result is PluginManager.CrashResult.Disabled
+			val crashCount = when (result) {
+				is PluginManager.CrashResult.Recorded -> result.crashCount
+				is PluginManager.CrashResult.Disabled -> pluginManager.crashTracker.getCrashCount(pluginId)
+			}
+
+			EventBus.getDefault().post(
+				PluginCrashedEvent(pluginId, result.pluginName, crashCount, wasDisabled, ThrowableUtils.getFullStackTrace(exception))
+			)
+			logger.warn("Plugin crash handled without killing process: {} (disabled={})", pluginId, wasDisabled)
+		}.onFailure { e ->
+			logger.error("Failed to handle plugin crash gracefully for: {}", pluginId, e)
+		}
+	}
+
+	private var lastPluginCrashTime = 0L
+
+	private fun installPluginCrashLooperGuard() {
+		Handler(Looper.getMainLooper()).post {
+			while (true) {
+				try {
+					Looper.loop()
+					break
+				} catch (e: Throwable) {
+					val pluginId = runCatching {
+						PluginManager.getInstance()?.let { pm ->
+							pm.crashTracker.findPluginForStackTrace(
+								e, pm.getLoadedPluginIds()
+							) { pm.getClassLoaderForPluginId(it) }
+						}
+					}.getOrNull()
+
+					if (pluginId != null) {
+						lastPluginCrashTime = System.currentTimeMillis()
+						handlePluginCrash(pluginId, e)
+					} else if (System.currentTimeMillis() - lastPluginCrashTime < COLLATERAL_CRASH_WINDOW_MS) {
+						logger.warn("Suppressing collateral crash after recent plugin crash: {}", e.message)
+					} else {
+						handleUncaughtException(Thread.currentThread(), e)
+						break
+					}
+				}
+			}
+		}
+		logger.info("Plugin crash Looper guard installed on main thread")
+	}
+
+	private const val COLLATERAL_CRASH_WINDOW_MS = 3000L
+
+	private fun writeException(throwable: Throwable?) =
+		runCatching {
+			// ignore errors
+			File(FileUtil.getExternalStorageDir(), "idelog.txt")
+				.writer()
+				.buffered()
+				.use { outputStream ->
+					outputStream.write(ThrowableUtils.getFullStackTrace(throwable))
+				}
+		}
+
+	private fun startLogcatReader() {
+		if (ideLogcatReader != null) {
+			// already started
+			return
+		}
+
+		logger.info("Starting logcat reader...")
+		ideLogcatReader = IDELogcatReader().also { it.start() }
+	}
+
+	private fun stopLogcatReader() {
+		logger.info("Stopping logcat reader...")
+		ideLogcatReader?.stop()
+		ideLogcatReader = null
+	}
+
+	@OptIn(DelicateCoroutinesApi::class)
+	private fun initializePluginSystem() {
+		try {
+			logger.info("Initializing plugin system...")
+
+			// Create a plugin logger adapter
+			val pluginLogger =
+				object : PluginLogger {
+					override val pluginId = "system"
+
+					override fun debug(message: String) = logger.debug(message)
+
+					override fun debug(
+						message: String,
+						error: Throwable,
+					) = logger.debug(message, error)
+
+					override fun info(message: String) = logger.info(message)
+
+					override fun info(
+						message: String,
+						error: Throwable,
+					) = logger.info(message, error)
+
+					override fun warn(message: String) = logger.warn(message)
+
+					override fun warn(
+						message: String,
+						error: Throwable,
+					) = logger.warn(message, error)
+
+					override fun error(message: String) = logger.error(message)
+
+					override fun error(
+						message: String,
+						error: Throwable,
+					) = logger.error(message, error)
+				}
+
+			pluginManager =
+				PluginManager.getInstance(
+					context = application,
+					eventBus = EventBus.getDefault(),
+					logger = pluginLogger,
+				)
+
+			// Set up plugin service providers
+			setupPluginServices()
+			setupPluginInflationErrorHandler()
+
+			// Load plugins asynchronously
+			GlobalScope.launch {
+				try {
+					pluginManager?.loadPlugins()
+					logger.info("Plugin system initialized successfully")
+				} catch (e: Exception) {
+					logger.error("Failed to load plugins", e)
+				}
+			}
+		} catch (e: Exception) {
+			Sentry.captureException(e)
+			logger.error("Failed to initialize plugin system", e)
+		}
+	}
+
+	/**
+	 * Sets up the plugin service providers to integrate with AndroidIDE's actual systems.
+	 */
+	private fun setupPluginServices() {
+		pluginManager?.let { manager ->
+			manager.setActivityProvider { application.foregroundActivity }
+			logger.info("Plugin services configured successfully")
+		}
+	}
+
+	private fun setupPluginInflationErrorHandler() {
+		PluginFragmentHelper.onPluginInflationError = { pluginId, error ->
+			logger.error("Plugin layout inflation failed for: {}", pluginId, error)
+			runCatching {
+				val pm = PluginManager.getInstance() ?: return@runCatching
+				val result = pm.recordPluginCrash(pluginId)
+				val wasDisabled = result is PluginManager.CrashResult.Disabled
+				val crashCount = when (result) {
+					is PluginManager.CrashResult.Recorded -> result.crashCount
+					is PluginManager.CrashResult.Disabled -> pm.crashTracker.getCrashCount(pluginId)
+				}
+				EventBus.getDefault().post(
+					PluginCrashedEvent(pluginId, result.pluginName, crashCount, wasDisabled, ThrowableUtils.getFullStackTrace(error))
+				)
+			}
+		}
+	}
+
+	@Suppress("unused")
+	@Subscribe(threadMode = ThreadMode.MAIN)
+	fun onPrefChanged(event: PreferenceChangeEvent) {
+		val enabled = event.value as? Boolean?
+		if (event.key == DevOpsPreferences.KEY_DEVOPTS_DEBUGGING_DUMPLOGS) {
+			if (enabled == true) {
+				startLogcatReader()
+			} else {
+				stopLogcatReader()
+			}
+		} else if (event.key == GeneralPreferences.UI_MODE && GeneralPreferences.uiMode != AppCompatDelegate.getDefaultNightMode()) {
+			AppCompatDelegate.setDefaultNightMode(GeneralPreferences.uiMode)
+		} else if (event.key == GeneralPreferences.SELECTED_LOCALE) {
+			// Use empty locale list if the locale has been reset to 'System Default'
+			val selectedLocale = GeneralPreferences.selectedLocale
+			val localeListCompat =
+				selectedLocale?.let {
+					LocaleListCompat.create(LocaleProvider.getLocale(selectedLocale))
+				} ?: LocaleListCompat.getEmptyLocaleList()
+
+			AppCompatDelegate.setApplicationLocales(localeListCompat)
+		}
+	}
+}

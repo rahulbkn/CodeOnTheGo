@@ -1,0 +1,183 @@
+/*
+ *  This file is part of AndroidIDE.
+ *
+ *  AndroidIDE is free software: you can redistribute it and/or modify
+ *  it under the terms of the GNU General Public License as published by
+ *  the Free Software Foundation, either version 3 of the License, or
+ *  (at your option) any later version.
+ *
+ *  AndroidIDE is distributed in the hope that it will be useful,
+ *  but WITHOUT ANY WARRANTY; without even the implied warranty of
+ *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ *  GNU General Public License for more details.
+ *
+ *  You should have received a copy of the GNU General Public License
+ *   along with AndroidIDE.  If not, see <https://www.gnu.org/licenses/>.
+ */
+package com.itsaky.androidide.fragments.output
+
+import android.os.Bundle
+import android.view.View
+import androidx.fragment.app.activityViewModels
+import androidx.lifecycle.lifecycleScope
+import com.itsaky.androidide.R
+import com.itsaky.androidide.editor.ui.IDEEditor
+import com.itsaky.androidide.idetooltips.TooltipTag
+import com.itsaky.androidide.utils.BuildInfoUtils
+import com.itsaky.androidide.viewmodel.BuildOutputViewModel
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.channels.ReceiveChannel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+
+class BuildOutputFragment : NonEditableEditorFragment() {
+
+	private val buildOutputViewModel: BuildOutputViewModel by activityViewModels()
+
+	companion object {
+		private const val LAYOUT_TIMEOUT_MS = 2000L
+	}
+
+	override val currentEditor: IDEEditor? get() = editor
+
+	private val logChannel = Channel<String>(Channel.UNLIMITED)
+
+	override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
+		super.onViewCreated(view, savedInstanceState)
+		editor?.tag = TooltipTag.PROJECT_BUILD_OUTPUT
+		emptyStateViewModel.setEmptyMessage(getString(R.string.msg_emptyview_buildoutput))
+
+		viewLifecycleOwner.lifecycleScope.launch {
+			restoreWindowFromViewModel()
+			launch(Dispatchers.Default) { processLogs() }
+			launch {
+				val content = buildOutputViewModel.getFullContent()
+				buildOutputViewModel.setCachedSnapshot(content)
+			}
+		}
+	}
+
+	private suspend fun restoreWindowFromViewModel() {
+		val content = withContext(Dispatchers.IO) { buildOutputViewModel.getWindowForEditor() }
+		if (content.isEmpty()) return
+		withContext(Dispatchers.Main) {
+			val editor = this@BuildOutputFragment.editor ?: return@withContext
+			val layoutCompleted = withTimeoutOrNull(LAYOUT_TIMEOUT_MS) {
+				editor.awaitLayout(onForceVisible = { emptyStateViewModel.setEmpty(false) })
+			}
+			if (layoutCompleted != null) {
+				editor.appendBatch(content)
+				emptyStateViewModel.setEmpty(false)
+			} else {
+				// Timeout: defer append until layout is ready so content is not lost
+				val job =
+					viewLifecycleOwner.lifecycleScope.launch(Dispatchers.Main) {
+						editor.run {
+							awaitLayout(onForceVisible = { emptyStateViewModel.setEmpty(false) })
+							appendBatch(content)
+							emptyStateViewModel.setEmpty(false)
+						}
+					}
+				job.join()
+			}
+		}
+	}
+
+	override fun onDestroyView() {
+		editor?.release()
+		super.onDestroyView()
+	}
+
+	override fun clearOutput() {
+		buildOutputViewModel.clear()
+		super.clearOutput()
+	}
+
+	override fun getShareableContent(): String {
+		val snapshot = buildOutputViewModel.getCachedContentSnapshot()
+		return if (snapshot.isEmpty()) "" else BuildInfoUtils.BASIC_INFO + System.lineSeparator() + snapshot
+	}
+
+	fun appendOutput(output: String?) {
+		if (!output.isNullOrEmpty()) {
+			logChannel.trySend(output)
+		}
+	}
+
+	/**
+	 * Ensures the string ends with a newline character (`\n`).
+	 * Useful for maintaining correct formatting when concatenating log lines.
+	 */
+	private fun String.ensureNewline(): String =
+		if (endsWith('\n')) this else "$this\n"
+
+	/**
+	 * Immediately drains (consumes) all available messages from the channel into the [buffer].
+	 *
+	 * This is a **non-blocking** operation that enables batching, grouping hundreds of pending lines
+	 * into a single memory operation to avoid saturating the UI queue.
+	 */
+	private fun ReceiveChannel<String>.drainTo(buffer: StringBuilder) {
+		var result = tryReceive()
+		while (result.isSuccess) {
+			val line = result.getOrNull()
+			if (!line.isNullOrEmpty()) {
+				buffer.append(line.ensureNewline())
+			}
+			result = tryReceive()
+		}
+	}
+
+	/**
+	 * Main log orchestrator: Consumes, Batches, and Dispatches.
+	 *
+	 * 1. Suspends (zero CPU usage) until the first log arrives.
+	 * 2. Wakes up and drains the entire queue (Batching).
+	 * 3. Sends the complete block to the UI in a single pass.
+	 */
+	private suspend fun processLogs() = with(StringBuilder()) {
+		for (firstLine in logChannel) {
+			append(firstLine.ensureNewline())
+			logChannel.drainTo(this)
+
+			if (isNotEmpty()) {
+				val batchText = toString()
+				clear()
+				flushToEditor(batchText)
+			}
+		}
+	}
+
+	/**
+	 * Performs the safe UI update on the Main Thread.
+	 *
+	 * Appends to the session file on a background dispatcher before switching to Main.
+	 * Uses [IDEEditor.awaitLayout] to guarantee the editor has physical dimensions (width > 0)
+	 * before attempting to insert text, preventing the Sora library's `ArrayIndexOutOfBoundsException`.
+	 */
+	private suspend fun flushToEditor(text: String) {
+		buildOutputViewModel.append(text)
+		withContext(Dispatchers.Main) {
+			editor?.run {
+				val layoutCompleted = withTimeoutOrNull(LAYOUT_TIMEOUT_MS) {
+					awaitLayout(onForceVisible = { emptyStateViewModel.setEmpty(false) })
+				}
+				if (layoutCompleted != null) {
+					appendBatch(text)
+					emptyStateViewModel.setEmpty(false)
+				} else {
+					// Timeout: defer append until layout is ready (same as restoreWindowFromViewModel)
+					viewLifecycleOwner.lifecycleScope.launch(Dispatchers.Main) {
+						editor?.run {
+							awaitLayout(onForceVisible = { emptyStateViewModel.setEmpty(false) })
+							appendBatch(text)
+							emptyStateViewModel.setEmpty(false)
+						}
+					}
+				}
+			}
+		}
+	}
+}
